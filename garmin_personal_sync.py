@@ -8,7 +8,7 @@ import gspread
 
 # 1. Read credentials from GitHub Secrets
 
-GARMIN_API_KEY = os.environ["GARMIN_API_KEY"]
+GARMIN_API_KEY = os.environ["GARMIN_API_KEY"].strip()
 GOOGLE_CREDENTIALS = json.loads(
     os.environ["GOOGLE_CREDENTIALS"]
 )
@@ -29,7 +29,13 @@ token_response = requests.post(
     },
     timeout=30,
 )
+if not GARMIN_API_KEY:
+    raise RuntimeError("GARMIN_API_KEY is empty")
 
+if not token_response.ok:
+    raise RuntimeError(
+        f"Garmin authentication failed: HTTP {token_response.status_code}"
+    )
 token_response.raise_for_status()
 
 # Garmin returns the bearer token as text.
