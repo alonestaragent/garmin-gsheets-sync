@@ -300,6 +300,261 @@ if DATE in existing_dates:
 else:
 
     worksheet.append_row(row)
+print(f"Garmin health metrics synchronized for {DATE}")
+# =====================================
+# MARATHON TRAINING: RUNNING ACTIVITIES
+# =====================================
 
+from datetime import timedelta
+
+
+# Retrieve runs from the previous 30 days.
+# This also helps recover activities missed
+# by an earlier synchronization.
+
+running_start = (
+    TODAY - timedelta(days=30)
+).isoformat()
+
+running_end = TODAY.isoformat()
+
+
+# =====================================
+# RETRIEVE RUNNING ACTIVITIES
+# =====================================
+
+running_activities = []
+
+page_size = 100
+offset = 0
+
+while True:
+
+    batch = get_data(
+        "/activitylist-service/activities/search/activities",
+        params={
+            "startDate": running_start,
+            "endDate": running_end,
+            "activityType": "running",
+            "start": offset,
+            "limit": page_size,
+        },
+    )
+
+    if not isinstance(batch, list):
+        raise RuntimeError(
+            "Unexpected Garmin activity response format"
+        )
+
+    running_activities.extend(batch)
+
+    if len(batch) < page_size:
+        break
+
+    offset += len(batch)
+
+
+# =====================================
+# CONNECT TO RUNNING WORKSHEET
+# =====================================
+
+running_sheet_name = "Running Activities"
+
+try:
+    running_sheet = spreadsheet.worksheet(
+        running_sheet_name
+    )
+
+except gspread.WorksheetNotFound:
+
+    running_sheet = spreadsheet.add_worksheet(
+        title=running_sheet_name,
+        rows=3000,
+        cols=11,
+    )
+
+
+running_headers = [
+    "Activity ID",
+    "Date",
+    "Activity Name",
+    "Distance (km)",
+    "Duration (min)",
+    "Pace (min/km)",
+    "Average HR",
+    "Maximum HR",
+    "Elevation Gain (m)",
+    "Calories",
+    "Activity Type",
+]
+
+if running_sheet.row_values(1) != running_headers:
+
+    running_sheet.update(
+        range_name="A1:K1",
+        values=[running_headers],
+    )
+
+
+# =====================================
+# PREVENT DUPLICATE ACTIVITIES
+# =====================================
+
+existing_ids = {
+    str(activity_id): row_number
+    for row_number, activity_id in enumerate(
+        running_sheet.col_values(1),
+        start=1,
+    )
+    if row_number > 1 and activity_id
+}
+
+
+# =====================================
+# PROCESS RUNNING ACTIVITIES
+# =====================================
+
+def number_or_blank(value):
+    if value is None or value == "":
+        return ""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return ""
+
+
+new_runs = 0
+updated_runs = 0
+
+for activity in running_activities:
+
+    activity_id = activity.get("activityId")
+
+    if activity_id is None:
+        continue
+
+    activity_id = str(activity_id)
+
+    activity_name = activity.get(
+        "activityName", ""
+    )
+
+    start_time = activity.get(
+        "startTimeLocal", ""
+    )
+
+    activity_date = start_time[:10]
+
+    distance_m = number_or_blank(
+        activity.get("distance")
+    )
+
+    duration_s = number_or_blank(
+        activity.get("duration")
+    )
+
+    if distance_m == "":
+        distance_km = ""
+    else:
+        distance_km = round(
+            distance_m / 1000, 2
+        )
+
+    if duration_s == "":
+        duration_min = ""
+    else:
+        duration_min = round(
+            duration_s / 60, 2
+        )
+
+    # Calculate pace as minutes per kilometre.
+
+    if (
+        distance_m != ""
+        and duration_s != ""
+        and distance_m > 0
+    ):
+        pace_minutes = (
+            duration_s / 60
+        ) / (distance_m / 1000)
+
+        pace_total_seconds = round(
+            pace_minutes * 60
+        )
+
+        pace = (
+            f"{pace_total_seconds // 60}:"
+            f"{pace_total_seconds % 60:02d}"
+        )
+    else:
+        pace = ""
+
+    avg_hr = activity.get(
+        "averageHR", ""
+    )
+
+    max_hr = activity.get(
+        "maxHR", ""
+    )
+
+    elevation = activity.get(
+        "elevationGain", ""
+    )
+
+    calories = activity.get(
+        "calories", ""
+    )
+
+    activity_type_data = activity.get(
+        "activityType"
+    ) or {}
+
+    activity_type = activity_type_data.get(
+        "typeKey", ""
+    )
+
+    row = [
+        activity_id,
+        activity_date,
+        activity_name,
+        distance_km,
+        duration_min,
+        pace,
+        avg_hr,
+        max_hr,
+        elevation,
+        calories,
+        activity_type,
+    ]
+
+    if activity_id in existing_ids:
+
+        row_number = existing_ids[activity_id]
+
+        running_sheet.update(
+            range_name=f"A{row_number}:K{row_number}",
+            values=[row],
+        )
+
+        updated_runs += 1
+
+    else:
+
+        running_sheet.append_row(row)
+
+        new_row_number = len(
+            running_sheet.col_values(1)
+        )
+
+        existing_ids[activity_id] = new_row_number
+
+        new_runs += 1
+
+
+print(
+    f"Running synchronization complete. "
+    f"New: {new_runs}, "
+    f"Updated: {updated_runs}"
+)
 
 print(f"Garmin health metrics synchronized for {DATE}")
