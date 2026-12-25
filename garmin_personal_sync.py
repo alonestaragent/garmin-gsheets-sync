@@ -1,23 +1,45 @@
 import os
 import json
-from datetime import date
+import statistics
+
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import requests
 import gspread
 
 
-# 1. Read credentials from GitHub Secrets
+# ============================================
+# CONFIGURATION
+# ============================================
+
+BASE_URL = "https://personal.connectapi.garmin.com"
 
 GARMIN_API_KEY = os.environ["GARMIN_API_KEY"].strip()
+
 GOOGLE_CREDENTIALS = json.loads(
     os.environ["GOOGLE_CREDENTIALS"]
 )
+
 SHEET_ID = os.environ["SHEET_ID"]
 
+TODAY = datetime.now(
+    ZoneInfo("Europe/Warsaw")
+).date()
 
-# 2. Authenticate with Garmin
+REPORT_DATE = TODAY - timedelta(days=1)
 
-BASE_URL = "https://personal.connectapi.garmin.com"
+DATE = REPORT_DATE.isoformat()
+
+ACTIVITY_LOOKBACK_DAYS = 30
+
+
+# ============================================
+# AUTHENTICATION
+# ============================================
+
+if not GARMIN_API_KEY:
+    raise RuntimeError("GARMIN_API_KEY is empty")
 
 token_response = requests.post(
     BASE_URL
@@ -29,283 +51,182 @@ token_response = requests.post(
     },
     timeout=30,
 )
-if not GARMIN_API_KEY:
-    raise RuntimeError("GARMIN_API_KEY is empty")
 
-if not token_response.ok:
-    raise RuntimeError(
-        f"Garmin authentication failed: HTTP {token_response.status_code}"
-    )
 token_response.raise_for_status()
 
-# Garmin returns the bearer token as text.
 access_token = token_response.text.strip()
 
+if not access_token:
+    raise RuntimeError("Garmin returned an empty token")
 
-# 3. Retrieve Garmin health data
-
-today = date.today().isoformat()
-
-response = requests.get(
-    BASE_URL + "/usersummary-service/v2/dailysummaries",
-    headers={
-        "Authorization": f"Bearer {access_token}",
-        "Accept": "*/*",
-    },
-    params={
-        "startDate": today,
-        "endDate": today,
-    },
-    timeout=30,
-)
-
-response.raise_for_status()
-
-data = response.json() if response.content else None
+headers = {
+    "Authorization": f"Bearer {access_token}",
+    "Accept": "*/*",
+}
 
 
-# 4. Connect to Google Sheets
+# ============================================
+# HELPER FUNCTIONS
+# ============================================
+
+def get_data(endpoint, params=None):
+
+    response = requests.get(
+        BASE_URL + endpoint,
+        headers=headers,
+        params=params,
+        timeout=30,
+    )
+
+    response.raise_for_status()
+
+    if not response.content:
+        return None
+
+    return response.json()
+
+
+def optional_data(endpoint, params=None):
+
+    try:
+        return get_data(endpoint, params)
+
+    except requests.RequestException as error:
+        print(
+            f"Optional Garmin endpoint unavailable: "
+            f"{endpoint}: {type(error).__name__}"
+        )
+        return None
+
+
+def first_record(data):
+
+    if isinstance(data, list):
+        return data[0] if data else {}
+
+    if isinstance(data, dict):
+        return data
+
+    return {}
+
+
+def value(data, *keys):
+
+    if not isinstance(data, dict):
+        return ""
+
+    for key in keys:
+
+        result = data.get(key)
+
+        if result is not None:
+            return result
+
+    return ""
+
+
+def safe_float(number):
+
+    try:
+        if number is None or number == "":
+            return None
+
+        return float(number)
+
+    except (ValueError, TypeError):
+        return None
+
+
+def sheet_number(number):
+
+    return "" if number is None else number
+
+
+def get_worksheet(spreadsheet, name, columns):
+
+    try:
+        return spreadsheet.worksheet(name)
+
+    except gspread.WorksheetNotFound:
+        return spreadsheet.add_worksheet(
+            title=name,
+            rows=3000,
+            cols=columns,
+        )
+
+
+def upsert_by_id(worksheet, identifier, row):
+
+    existing = worksheet.col_values(1)
+
+    identifier = str(identifier)
+
+    if identifier in existing:
+
+        row_number = existing.index(identifier) + 1
+
+        last_column = chr(64 + len(row))
+
+        worksheet.update(
+            range_name=(
+                f"A{row_number}:"
+                f"{last_column}{row_number}"
+            ),
+            values=[row],
+        )
+
+    else:
+        worksheet.append_row(row)
+
+
+# ============================================
+# CONNECT GOOGLE SHEETS
+# ============================================
 
 google_client = gspread.service_account_from_dict(
     GOOGLE_CREDENTIALS
 )
 
-spreadsheet = google_client.open_by_key(SHEET_ID)
-
-try:
-    worksheet = spreadsheet.worksheet("Garmin Raw Data")
-except gspread.WorksheetNotFound:
-    worksheet = spreadsheet.add_worksheet(
-        title="Garmin Raw Data",
-        rows=1000,
-        cols=2,
-    )
-    worksheet.append_row(["Date", "Garmin Data"])
-
-
-# 5. Update today's data
-
-dates = worksheet.col_values(1)
-
-row_data = [
-    today,
-    json.dumps(data, ensure_ascii=False),
-]
-
-if today in dates:
-    row_number = dates.index(today) + 1
-    worksheet.update(
-        range_name=f"A{row_number}:B{row_number}",
-        values=[row_data],
-    )
-else:
-    worksheet.append_row(row_data)
-
-
-print("Garmin synchronization completed successfully.")
-
-# ============================================
-# MARATHON TRAINING RECOVERY MONITOR
-# ============================================
-
-from statistics import median
-
-
-def safe_float(value):
-    try:
-        if value is None or value == "":
-            return None
-        return float(value)
-    except (ValueError, TypeError):
-        return None
-
-
-# ============================================
-# LOAD HISTORICAL HEALTH METRICS
-# ============================================
-
-health_sheet = spreadsheet.worksheet(
-    "Health Metrics"
-)
-
-records = health_sheet.get_all_records()
-
-# Use up to 14 previous days as a baseline.
-# Exclude the day currently being assessed.
-
-previous_records = sorted(
-    [
-        record for record in records
-        if str(record.get("Date", "")) < DATE
-    ],
-    key=lambda record: str(record.get("Date", "")),
-    reverse=True,
-)[:14]
-
-
-def historical_median(column):
-
-    values = [
-        safe_float(record.get(column))
-        for record in previous_records
-    ]
-
-    values = [
-        number for number in values
-        if number is not None and number > 0
-    ]
-
-    if len(values) < 7:
-        return None
-
-    return median(values)
-
-
-baseline_hrv = historical_median("HRV")
-
-baseline_resting_hr = historical_median(
-    "Resting HR"
+spreadsheet = google_client.open_by_key(
+    SHEET_ID
 )
 
 
 # ============================================
-# ANALYZE RECOVERY INDICATORS
+# DAILY GARMIN SUMMARY
 # ============================================
 
-warnings = []
-
-current_hrv = safe_float(hrv_night)
-
-current_resting_hr = safe_float(resting_hr)
-
-current_sleep = safe_float(sleep_hours)
-
-
-# HRV warning:
-# More than 20% below personal baseline.
-
-if (
-    baseline_hrv is not None
-    and current_hrv is not None
-    and current_hrv < baseline_hrv * 0.80
-):
-    warnings.append(
-        "HRV significantly below recent baseline"
-    )
-
-
-# Resting heart rate warning:
-# More than 7 bpm above personal baseline.
-
-if (
-    baseline_resting_hr is not None
-    and current_resting_hr is not None
-    and current_resting_hr > baseline_resting_hr + 7
-):
-    warnings.append(
-        "Resting heart rate elevated"
-    )
-
-
-# Sleep warning:
-# Less than 6 hours.
-
-if (
-    current_sleep is not None
-    and current_sleep < 6
-):
-    warnings.append(
-        "Short sleep duration"
-    )
-
-
-# ============================================
-# CLASSIFY RECOVERY STATUS
-# ============================================
-
-available_indicators = sum([
-    baseline_hrv is not None
-        and current_hrv is not None,
-    baseline_resting_hr is not None
-        and current_resting_hr is not None,
-    current_sleep is not None,
-])
-
-if available_indicators < 2:
-
-    recovery_status = "INSUFFICIENT DATA"
-
-elif len(warnings) >= 2:
-
-    recovery_status = "RED"
-
-elif len(warnings) == 1:
-
-    recovery_status = "YELLOW"
-
-else:
-
-    recovery_status = "GREEN"
-
-
-# ============================================
-# WRITE RESULTS TO GOOGLE SHEETS
-# ============================================
-
-try:
-    recovery_sheet = spreadsheet.worksheet(
-        "Recovery Monitor"
-    )
-
-except gspread.WorksheetNotFound:
-
-    recovery_sheet = spreadsheet.add_worksheet(
-        title="Recovery Monitor",
-        rows=2000,
-        cols=4,
-    )
-
-
-headers = [
-    "Date",
-    "Recovery Status",
-    "Warning Count",
-    "Warnings",
-]
-
-recovery_sheet.update(
-    range_name="A1:D1",
-    values=[headers],
+daily_data = get_data(
+    "/usersummary-service/v2/dailysummaries",
+    params={
+        "startDate": DATE,
+        "endDate": DATE,
+    },
 )
 
-recovery_row = [
+daily = first_record(daily_data)
+
+
+# ============================================
+# SAVE RAW DATA
+# ============================================
+
+raw_sheet = get_worksheet(
+    spreadsheet,
+    "Garmin Raw Data",
+    2,
+)
+
+raw_sheet.update(
+    range_name="A1:B1",
+    values=[["Date", "Garmin Data"]],
+)
+
+upsert_by_id(
+    raw_sheet,
     DATE,
-    recovery_status,
-    len(warnings),
-    "; ".join(warnings),
-]
-
-existing_dates = recovery_sheet.col_values(1)
-
-if DATE in existing_dates:
-
-    row_number = existing_dates.index(DATE) + 1
-
-    recovery_sheet.update(
-        range_name=f"A{row_number}:D{row_number}",
-        values=[recovery_row],
-    )
-
-else:
-
-    recovery_sheet.append_row(recovery_row)
-
-
-# ============================================
-# DISPLAY RESULT
-# ============================================
-
-print(
-    f"Recovery assessment completed: "
-    f"{recovery_status}"
-)
+    [
+        DATE,
+        json.dumps(
+            daily_data,
+            ensure_ascii=False
