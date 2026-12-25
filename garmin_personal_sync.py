@@ -330,16 +330,15 @@ offset = 0
 
 while True:
 
-    batch = get_data(
-        "/activitylist-service/activities/search/activities",
-        params={
-            "startDate": running_start,
-            "endDate": running_end,
-            "activityType": "running",
-            "start": offset,
-            "limit": page_size,
-        },
-    )
+batch = get_data(
+    "/activitylist-service/activities/search/activities",
+    params={
+        "startDate": running_start,
+        "endDate": running_end,
+        "start": offset,
+        "limit": page_size,
+    },
+)
 
     if not isinstance(batch, list):
         raise RuntimeError(
@@ -427,7 +426,24 @@ new_runs = 0
 updated_runs = 0
 
 for activity in running_activities:
+    activity_type_data = activity.get("activityType") or {}
 
+    activity_type = activity_type_data.get(
+        "typeKey", ""
+    ).lower()
+
+    allowed_types = {
+        "running",
+        "trail_running",
+        "treadmill_running",
+        "walking",
+        "speed_walking",
+        "hiking",
+    }
+
+    if activity_type not in allowed_types:
+        continue
+        
     activity_id = activity.get("activityId")
 
     if activity_id is None:
@@ -503,14 +519,6 @@ for activity in running_activities:
 
     calories = activity.get(
         "calories", ""
-    )
-
-    activity_type_data = activity.get(
-        "activityType"
-    ) or {}
-
-    activity_type = activity_type_data.get(
-        "typeKey", ""
     )
 
     row = [
