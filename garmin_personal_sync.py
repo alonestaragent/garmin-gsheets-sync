@@ -332,8 +332,8 @@ while True:
     batch = get_data(
         "/activitylist-service/activities/search/activities",
         params={
-            "startDate": activity_start,
-            "endDate": activity_end,
+            "startDate": running_start,
+            "endDate": running_end,
             "start": offset,
             "limit": page_size,
         },
@@ -344,7 +344,7 @@ while True:
             "Unexpected Garmin activity response"
         )
 
-    activities.extend(batch)
+    running_activities.extend(batch)
 
     if len(batch) < page_size:
         break
@@ -356,7 +356,7 @@ while True:
 # CONNECT TO RUNNING WORKSHEET
 # =====================================
 
-running_sheet_name = "Running Activities"
+running_sheet_name = "Running & Walking Activities"
 
 try:
     running_sheet = spreadsheet.worksheet(
