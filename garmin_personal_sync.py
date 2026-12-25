@@ -329,23 +329,22 @@ page_size = 100
 offset = 0
 
 while True:
-
-batch = get_data(
-    "/activitylist-service/activities/search/activities",
-    params={
-        "startDate": running_start,
-        "endDate": running_end,
-        "start": offset,
-        "limit": page_size,
-    },
-)
+    batch = get_data(
+        "/activitylist-service/activities/search/activities",
+        params={
+            "startDate": activity_start,
+            "endDate": activity_end,
+            "start": offset,
+            "limit": page_size,
+        },
+    )
 
     if not isinstance(batch, list):
         raise RuntimeError(
-            "Unexpected Garmin activity response format"
+            "Unexpected Garmin activity response"
         )
 
-    running_activities.extend(batch)
+    activities.extend(batch)
 
     if len(batch) < page_size:
         break
